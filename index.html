@@ -150,11 +150,20 @@ const _hasCode    = new URLSearchParams(_initSearch).has('code');
 const _hasInviteHash = _initHash.includes('type=invite');
 const _hasRecoveryHash = _initHash.includes('type=recovery');
 
+// Supabase redirects here with #error=...&error_code=otp_expired when an invite/reset
+// link is expired or already used. Detect it so we can explain instead of silently showing login.
+const _errParams = new URLSearchParams(_initHash.replace(/^#/, '') || _initSearch.replace(/^\?/, ''));
+const _authErrCode = _errParams.get('error_code') || _errParams.get('error');
+if (_authErrCode) {
+  sessionStorage.removeItem('lx_pending_setup');
+  sessionStorage.removeItem('lx_pending_reset');
+}
+
 // Persist setup signal in sessionStorage so it survives the SDK clearing the URL
-if (_hasCode || _hasInviteHash) {
+if (!_authErrCode && (_hasCode || _hasInviteHash)) {
   sessionStorage.setItem('lx_pending_setup', '1');
 }
-if (_hasRecoveryHash) {
+if (!_authErrCode && _hasRecoveryHash) {
   sessionStorage.setItem('lx_pending_reset', '1');
 }
 
@@ -163,10 +172,21 @@ const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 // Now derive the detection flags (URL may already be cleaned by SDK)
 const hashStr    = _initHash;
 const searchStr  = _initSearch;
-const isRecovery = _hasRecoveryHash || searchStr.includes('type=recovery')
-                   || !!sessionStorage.getItem('lx_pending_reset');
-const isInvite   = _hasInviteHash   || searchStr.includes('type=invite');
-const hasPkceCode = _hasCode || !!sessionStorage.getItem('lx_pending_setup');
+const isRecovery = !_authErrCode && (_hasRecoveryHash || searchStr.includes('type=recovery')
+                   || !!sessionStorage.getItem('lx_pending_reset'));
+const isInvite   = !_authErrCode && (_hasInviteHash || searchStr.includes('type=invite'));
+const hasPkceCode = !_authErrCode && (_hasCode || !!sessionStorage.getItem('lx_pending_setup'));
+
+if (_authErrCode) {
+  const msg = /expired|otp|invalid|access_denied/i.test(_authErrCode + ' ' + (_errParams.get('error_description') || ''))
+    ? 'That link has expired or has already been used (links are valid for 24 hours). Enter your email below and tap "Forgot password?" to get a fresh one.'
+    : 'That link could not be used. Enter your email below and tap "Forgot password?" to get a fresh one.';
+  const errEl = document.getElementById('error');
+  errEl.textContent = msg;
+  errEl.style.display = 'block';
+  // Clean the error out of the address bar so a refresh shows a normal login
+  history.replaceState(null, '', window.location.pathname);
+}
 
 function showSetPasswordScreen(mode, email) {
   document.getElementById('login-card').style.display = 'none';
@@ -352,7 +372,11 @@ async function forgotPassword() {
   }
 }
 
-document.addEventListener('keydown', e => { if (e.key === 'Enter') signIn(); });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  if (document.getElementById('reset-card').style.display === 'block') setNewPassword();
+  else signIn();
+});
 </script>
 <script>
 if ('serviceWorker' in navigator) {

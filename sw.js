@@ -1,4 +1,4 @@
-const CACHE = 'lifex-v15';
+const CACHE = 'lifex-v16';
 const ASSETS = [
   '/lifex-app/',
   '/lifex-app/index.html',
