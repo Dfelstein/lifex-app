@@ -958,6 +958,31 @@ function escHtml(s) {
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+// Shown when parse-pdf blocks an upload because the name on the PDF doesn't
+// match the client. Resolves true if staff confirm "Upload anyway", false on cancel.
+function showNameMismatchPrompt(zone, result) {
+  return new Promise(resolve => {
+    zone.classList.remove('uploading');
+    const pdfLine = result.reason === 'no_name_on_pdf'
+      ? `No patient name could be found on this ${escHtml(result.type || '')} PDF.`
+      : `PDF says <strong style="color:var(--text)">${escHtml(result.pdfName)}</strong>`;
+    zone.innerHTML = `
+      <div style="padding:12px;text-align:center" onclick="event.stopPropagation()">
+        <div style="font-size:22px;margin-bottom:8px">⚠️</div>
+        <div style="font-size:13px;color:var(--orange);font-weight:700;margin-bottom:6px">Check this is the right person</div>
+        <div style="font-size:12px;color:var(--muted2);margin-bottom:4px">${pdfLine}</div>
+        <div style="font-size:12px;color:var(--muted2);margin-bottom:12px">Uploading to <strong style="color:var(--text)">${escHtml(result.profileName || 'this client')}</strong></div>
+        <div style="font-size:11px;color:var(--muted2);margin-bottom:12px">Nothing has been saved or emailed yet.</div>
+        <div style="display:flex;gap:8px;justify-content:center">
+          <button data-act="cancel" style="padding:8px 16px;background:var(--surface2);color:var(--text);border:none;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600">Cancel</button>
+          <button data-act="confirm" style="padding:8px 16px;background:var(--orange);color:#000;border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:13px">Upload anyway</button>
+        </div>
+      </div>`;
+    zone.querySelector('[data-act=cancel]').onclick  = e => { e.stopPropagation(); resolve(false); };
+    zone.querySelector('[data-act=confirm]').onclick = e => { e.stopPropagation(); resolve(true); };
+  });
+}
+
 let clients = [];
 let currentUserId = null;
 
@@ -1210,14 +1235,29 @@ async function handleDrop(e, appt) {
 
     zone.innerHTML = `<div class="drop-icon">🤖</div><div>Detecting scan type…</div>`;
 
-    const res = await staffFetch(`${SUPABASE_URL}/functions/v1/parse-pdf`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pdfBase64: base64, clientId: appt.clientId, firstName: appt.firstName })
-    });
+    const send = async (confirmNameMismatch) => {
+      const res = await staffFetch(`${SUPABASE_URL}/functions/v1/parse-pdf`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pdfBase64: base64, clientId: appt.clientId, firstName: appt.firstName, confirmNameMismatch })
+      });
+      const r = await res.json();
+      if (r.error) throw new Error(r.error);
+      return r;
+    };
 
-    const result = await res.json();
-    if (result.error) throw new Error(result.error);
+    let result = await send(false);
+    if (result.nameMismatch) {
+      const ok = await showNameMismatchPrompt(zone, result);
+      if (!ok) {
+        zone.innerHTML = `<div class="drop-icon">📄</div><div>Upload cancelled — drop the correct PDF</div>`;
+        toast('Upload cancelled — nothing was saved or emailed', 'error');
+        return;
+      }
+      zone.classList.add('uploading');
+      zone.innerHTML = `<div class="drop-icon">⏳</div><div>Saving scan…</div>`;
+      result = await send(true);
+    }
 
     // Track uploaded scans — persist in both sessionStorage and localStorage
     const uploadedKey = `uploads-${appt.id}`;
@@ -2358,37 +2398,6 @@ async function handleProfileDrop(event, clientId) {
 
     zone.innerHTML = `<div class="drop-icon">🤖</div><div>Detecting scan type…</div>`;
 
-    // Phase 1: dry run — parse only, no save/email
-    const dryResp = await staffFetch(`${SUPABASE_URL}/functions/v1/parse-pdf`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pdfBase64: base64, clientId, parseOnly: true })
-    });
-    const dryResult = await dryResp.json();
-    if (dryResult.error) throw new Error(dryResult.error);
-
-    // Check name match
-    const clientName = (document.getElementById('cp-name')?.textContent || '').trim().toLowerCase();
-    const pdfName = (dryResult.patient_name || '').trim().toLowerCase();
-    const nameMismatch = pdfName && clientName && !pdfName.includes(clientName.split(' ')[0]) && !clientName.includes(pdfName.split(' ')[0]);
-
-    if (nameMismatch) {
-      zone.classList.remove('uploading');
-      zone.innerHTML = `
-        <div style="padding:12px;text-align:center">
-          <div style="font-size:22px;margin-bottom:8px">⚠️</div>
-          <div style="font-size:13px;color:var(--orange);font-weight:600;margin-bottom:4px">Name mismatch detected</div>
-          <div style="font-size:12px;color:var(--muted2);margin-bottom:12px">PDF says <strong style="color:var(--text)">${escHtml(dryResult.patient_name)}</strong> but client is <strong style="color:var(--text)">${escHtml(document.getElementById('cp-name')?.textContent)}</strong></div>
-          <div style="display:flex;gap:8px;justify-content:center">
-            <button onclick="confirmScanUpload('${clientId}','${encodeURIComponent(base64)}','${dryResult.type}')" style="padding:8px 16px;background:var(--orange);color:#000;border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:13px">Upload Anyway</button>
-            <button onclick="cancelScanUpload()" style="padding:8px 16px;background:var(--surface2);color:var(--text);border:none;border-radius:6px;cursor:pointer;font-size:13px">Cancel</button>
-          </div>
-        </div>`;
-      window._pendingScanBase64 = base64;
-      return;
-    }
-
-    // Phase 2: no mismatch — proceed with full upload
     await doScanUpload(base64, clientId, zone);
   } catch(e) {
     zone.classList.remove('uploading');
@@ -2397,16 +2406,21 @@ async function handleProfileDrop(event, clientId) {
   }
 }
 
-async function doScanUpload(base64, clientId, zone) {
+async function doScanUpload(base64, clientId, zone, confirmNameMismatch = false) {
   zone.classList.add('uploading');
   zone.innerHTML = `<div class="drop-icon">⏳</div><div>Saving scan…</div>`;
   const resp = await staffFetch(`${SUPABASE_URL}/functions/v1/parse-pdf`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pdfBase64: base64, clientId })
+    body: JSON.stringify({ pdfBase64: base64, clientId, confirmNameMismatch })
   });
   const result = await resp.json();
   if (result.error) throw new Error(result.error);
+  if (result.nameMismatch) {
+    const ok = await showNameMismatchPrompt(zone, result);
+    if (!ok) { cancelScanUpload(); toast('Upload cancelled — nothing was saved or emailed', 'error'); return; }
+    return doScanUpload(base64, clientId, zone, true);
+  }
   zone.classList.remove('uploading');
   if (result.skipped) {
     zone.classList.add('done');
@@ -2418,17 +2432,6 @@ async function doScanUpload(base64, clientId, zone) {
       const name = document.getElementById('cp-name').textContent.split(' ');
       viewClientProfile(clientId, name[0], name.slice(1).join(' '));
     }, 1500);
-  }
-}
-
-async function confirmScanUpload(clientId, encodedBase64, type) {
-  const zone = document.getElementById('cp-upload-zone');
-  try {
-    await doScanUpload(decodeURIComponent(encodedBase64), clientId, zone);
-  } catch(e) {
-    zone.classList.remove('uploading');
-    zone.innerHTML = `<div class="drop-icon">❌</div><div style="font-size:12px;color:var(--red);">${e.message}</div>`;
-    toast('Upload failed: ' + e.message, 'error');
   }
 }
 
@@ -3449,7 +3452,12 @@ async function startImport() {
       const parseResult = await parseRes.json();
       if (parseResult.error) throw new Error(parseResult.error);
 
-      if (parseResult.skipped) {
+      if (parseResult.nameMismatch) {
+        item.status = 'failed';
+        item.error = 'Name mismatch';
+        failed++;
+        addLog(`⚠ ${item.clientName} — ${item.file.name}: PDF name is "${parseResult.pdfName || 'not found'}" — NOT uploaded, nothing emailed. Upload from the client's profile if correct.`, 'var(--orange)');
+      } else if (parseResult.skipped) {
         item.status = 'skipped';
         addLog(`⊘ ${item.clientName} — ${item.file.name} (not a scan — skipped)`, 'var(--muted2)');
       } else {

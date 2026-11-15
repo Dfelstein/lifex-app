@@ -37,6 +37,38 @@ function toNum(v: any): number | null {
   return isNaN(n) ? null : n;
 }
 
+// ── Patient name safety check ────────────────────────────────────────
+// Stops a scan being saved/emailed to the wrong client. Compares the name
+// printed on the PDF with the client's profile name.
+function nameTokens(s: string): string[] {
+  return (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z]+/g, ' ').trim().split(' ').filter(Boolean);
+}
+function editDistance(a: string, b: string): number {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+// Same word, or a one-letter typo on longer names (Gary / Garry)
+function sameWord(a: string, b: string): boolean {
+  return a === b || (a.length >= 4 && b.length >= 4 && editDistance(a, b) <= 1);
+}
+// First names also allow nicknames/initials (Dan / Daniel, "D")
+function firstNameMatches(first: string, pdf: string[]): boolean {
+  return pdf.some(q => sameWord(q, first) || (q.length === 1 && q === first[0])
+    || (q.length >= 3 && first.startsWith(q)) || (first.length >= 3 && q.startsWith(first)));
+}
+function namesMatch(profileName: string, pdfName: string): boolean {
+  const p = nameTokens(profileName), q = nameTokens(pdfName);
+  if (!p.length || !q.length) return false;
+  const first = p[0], rest = p.slice(1);
+  // Surname: any non-first profile word appears on the PDF (handles double-barrelled names)
+  const surnameOk = rest.length === 0 || rest.some(r => q.some(x => sameWord(x, r)));
+  return surnameOk && firstNameMatches(first, q);
+}
+
 function toInt(v: any): number | null {
   const n = toNum(v);
   return n !== null ? Math.round(n) : null;
@@ -249,7 +281,7 @@ Deno.serve(async (req) => {
       return cors(JSON.stringify({ error: 'Unauthorized' }), 401);
     }
 
-    const { pdfBase64, clientId, firstName: firstNameHint, parseOnly } = await req.json();
+    const { pdfBase64, clientId, firstName: firstNameHint, parseOnly, confirmNameMismatch } = await req.json();
 
     if (!pdfBase64) {
       return cors(JSON.stringify({ error: 'Missing pdfBase64' }), 400);
@@ -316,15 +348,17 @@ Extract bone mineral density values:
   - bmd: Total Body BMD from the total body DXA results
 
 For RMR:
-{"type":"RMR","test_date":"YYYY-MM-DD","kcal":0,"kj":0,"fat_pct":0.0,"glucose_pct":0.0,"feo2":0.0,"pop_min":0,"pop_max":0}
+{"type":"RMR","patient_name":"","test_date":"YYYY-MM-DD","kcal":0,"kj":0,"fat_pct":0.0,"glucose_pct":0.0,"feo2":0.0,"pop_min":0,"pop_max":0}
 
 For BLOOD:
-{"type":"BLOOD","panel_date":"YYYY-MM-DD","lab_name":"","markers":[{"category":"","name":"","value":0.0,"unit":"","ref_min":0.0,"ref_max":0.0,"display_min":0.0,"display_max":0.0,"status":"normal"}]}
+{"type":"BLOOD","patient_name":"","panel_date":"YYYY-MM-DD","lab_name":"","markers":[{"category":"","name":"","value":0.0,"unit":"","ref_min":0.0,"ref_max":0.0,"display_min":0.0,"display_max":0.0,"status":"normal"}]}
 
 For HORMONES:
-{"type":"HORMONES","panel_date":"YYYY-MM-DD","markers":[{"name":"","value":0.0,"unit":"","ref_min":0.0,"ref_max":0.0,"display_min":0.0,"display_max":0.0,"status":"normal","note":""}]}
+{"type":"HORMONES","patient_name":"","panel_date":"YYYY-MM-DD","markers":[{"name":"","value":0.0,"unit":"","ref_min":0.0,"ref_max":0.0,"display_min":0.0,"display_max":0.0,"status":"normal","note":""}]}
 
 Status must be one of: normal, high, low, optimal.
+
+For every scan type, set patient_name to the patient's full name exactly as printed on the report (e.g. "Smith, John" or "John Smith"). If no patient name appears anywhere on the document, use "".
 
 If the document is NOT a health scan (e.g. a referral letter, consent form, invoice, or bone density-only report without body composition data), return exactly: {"type":"UNKNOWN"}
 
@@ -366,6 +400,24 @@ Return ONLY the JSON, no other text.`,
       auth: { autoRefreshToken: false, persistSession: false }
     });
     const scanType = parsed.type;
+
+    // Name safety check — runs BEFORE anything is stored or emailed.
+    // Staff must explicitly confirm (confirmNameMismatch: true) to override.
+    if (scanType && scanType !== 'UNKNOWN' && !confirmNameMismatch) {
+      const { data: prof } = await sb.from('profiles').select('full_name').eq('id', clientId).single();
+      const profileName = (prof?.full_name || '').trim();
+      const pdfName = String(parsed.patient_name || '').trim();
+      if (!pdfName || !profileName || !namesMatch(profileName, pdfName)) {
+        console.warn(`Name check blocked upload: client="${profileName}" pdf="${pdfName}" type=${scanType}`);
+        return cors(JSON.stringify({
+          nameMismatch: true,
+          reason: !pdfName ? 'no_name_on_pdf' : 'different_name',
+          pdfName: pdfName || null,
+          profileName: profileName || null,
+          type: scanType,
+        }));
+      }
+    }
 
     // Upload original PDF to storage
     const scanDate = parsed.scan_date || parsed.panel_date || parsed.test_date || new Date().toISOString().slice(0, 10);
