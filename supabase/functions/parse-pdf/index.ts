@@ -281,7 +281,7 @@ Deno.serve(async (req) => {
       return cors(JSON.stringify({ error: 'Unauthorized' }), 401);
     }
 
-    const { pdfBase64, clientId, firstName: firstNameHint, parseOnly, confirmNameMismatch } = await req.json();
+    const { pdfBase64, clientId, firstName: firstNameHint, parseOnly, confirmClientName } = await req.json();
 
     if (!pdfBase64) {
       return cors(JSON.stringify({ error: 'Missing pdfBase64' }), 400);
@@ -402,15 +402,27 @@ Return ONLY the JSON, no other text.`,
     const scanType = parsed.type;
 
     // Name safety check — runs BEFORE anything is stored or emailed.
-    // Staff must explicitly confirm (confirmNameMismatch: true) to override.
-    if (scanType && scanType !== 'UNKNOWN' && !confirmNameMismatch) {
+    // The only override is staff typing the client's full profile name exactly
+    // (confirmClientName), verified here so the browser can't skip it.
+    if (scanType && scanType !== 'UNKNOWN') {
       const { data: prof } = await sb.from('profiles').select('full_name').eq('id', clientId).single();
       const profileName = (prof?.full_name || '').trim();
       const pdfName = String(parsed.patient_name || '').trim();
-      if (!pdfName || !profileName || !namesMatch(profileName, pdfName)) {
-        console.warn(`Name check blocked upload: client="${profileName}" pdf="${pdfName}" type=${scanType}`);
+      const autoMatch = !!pdfName && !!profileName && namesMatch(profileName, pdfName);
+      const typedOk = !!profileName && typeof confirmClientName === 'string'
+        && nameTokens(confirmClientName).join(' ') === nameTokens(profileName).join(' ');
+      if (!autoMatch && typedOk) {
+        console.warn(`Name check OVERRIDDEN by typed confirmation: client="${profileName}" pdf="${pdfName}" type=${scanType}`);
+      }
+      if (!autoMatch && !typedOk) {
+        console.warn(`Name check blocked upload: client="${profileName}" pdf="${pdfName}" type=${scanType} typed=${confirmClientName ? 'wrong' : 'none'}`);
         return cors(JSON.stringify({
+          // `error` makes older portal builds show a clear failure instead of "saved"
+          error: !pdfName
+            ? `No patient name found on this ${scanType} PDF — nothing was saved or emailed. Check it's the right person.`
+            : `Name on PDF ("${pdfName}") doesn't match this client ("${profileName}") — nothing was saved or emailed.`,
           nameMismatch: true,
+          typedNameWrong: !!confirmClientName,
           reason: !pdfName ? 'no_name_on_pdf' : 'different_name',
           pdfName: pdfName || null,
           profileName: profileName || null,
