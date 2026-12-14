@@ -69,6 +69,32 @@ function namesMatch(profileName: string, pdfName: string): boolean {
   return surnameOk && firstNameMatches(first, q);
 }
 
+// The service role can't SELECT public.profiles here (permission denied since the
+// April RLS migration), so fall back through sources that do work.
+async function lookupClientName(sb: any, clientId: string, staffAuth: string | null): Promise<string> {
+  try {
+    const { data } = await sb.from('profiles').select('full_name').eq('id', clientId).maybeSingle();
+    if (data?.full_name?.trim()) return data.full_name.trim();
+  } catch { /* fall through */ }
+  try {
+    const { data } = await sb.auth.admin.getUserById(clientId);
+    const n = data?.user?.user_metadata?.full_name;
+    if (typeof n === 'string' && n.trim()) return n.trim();
+  } catch { /* fall through */ }
+  try {
+    // Read as the uploading staff member — RLS lets staff read all profiles (covers ghost/imported clients)
+    if (staffAuth) {
+      const asStaff = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { autoRefreshToken: false, persistSession: false },
+        global: { headers: { Authorization: staffAuth } },
+      });
+      const { data } = await asStaff.from('profiles').select('full_name').eq('id', clientId).maybeSingle();
+      if (data?.full_name?.trim()) return data.full_name.trim();
+    }
+  } catch { /* fall through */ }
+  return '';
+}
+
 function toInt(v: any): number | null {
   const n = toNum(v);
   return n !== null ? Math.round(n) : null;
@@ -405,8 +431,7 @@ Return ONLY the JSON, no other text.`,
     // The only override is staff typing the client's full profile name exactly
     // (confirmClientName), verified here so the browser can't skip it.
     if (scanType && scanType !== 'UNKNOWN') {
-      const { data: prof } = await sb.from('profiles').select('full_name').eq('id', clientId).single();
-      const profileName = (prof?.full_name || '').trim();
+      const profileName = await lookupClientName(sb, clientId, req.headers.get('Authorization'));
       const pdfName = String(parsed.patient_name || '').trim();
       const autoMatch = !!pdfName && !!profileName && namesMatch(profileName, pdfName);
       const typedOk = !!profileName && typeof confirmClientName === 'string'
@@ -418,12 +443,14 @@ Return ONLY the JSON, no other text.`,
         console.warn(`Name check blocked upload: client="${profileName}" pdf="${pdfName}" type=${scanType} typed=${confirmClientName ? 'wrong' : 'none'}`);
         return cors(JSON.stringify({
           // `error` makes older portal builds show a clear failure instead of "saved"
-          error: !pdfName
+          error: !profileName
+            ? `Couldn't look up this client's name to check the PDF — nothing was saved or emailed. Tell Daniel.`
+            : !pdfName
             ? `No patient name found on this ${scanType} PDF — nothing was saved or emailed. Check it's the right person.`
             : `Name on PDF ("${pdfName}") doesn't match this client ("${profileName}") — nothing was saved or emailed.`,
           nameMismatch: true,
           typedNameWrong: !!confirmClientName,
-          reason: !pdfName ? 'no_name_on_pdf' : 'different_name',
+          reason: !profileName ? 'client_name_lookup_failed' : !pdfName ? 'no_name_on_pdf' : 'different_name',
           pdfName: pdfName || null,
           profileName: profileName || null,
           type: scanType,
