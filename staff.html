@@ -987,6 +987,14 @@ function showNameMismatchPrompt(zone, result) {
           <button data-act="confirm" disabled style="padding:8px 16px;background:var(--orange);color:#000;border:none;border-radius:6px;font-weight:700;cursor:not-allowed;font-size:13px;opacity:0.35">Upload anyway</button>
         </div>
       </div>`;
+    if (!target) {
+      // Server couldn't read the client's name — typing can't be checked, so only allow Cancel
+      zone.querySelector('[data-role=typed]').style.display = 'none';
+      zone.querySelector('[data-act=confirm]').style.display = 'none';
+      zone.querySelector('[data-role=hint]').textContent = "Couldn't look up this client's name — please tell Daniel.";
+      zone.querySelector('[data-act=cancel]').onclick = e => { e.stopPropagation(); resolve(null); };
+      return;
+    }
     const input = zone.querySelector('[data-role=typed]');
     const btn = zone.querySelector('[data-act=confirm]');
     const hint = zone.querySelector('[data-role=hint]');
